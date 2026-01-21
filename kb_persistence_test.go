@@ -79,12 +79,12 @@ func TestKnowledgeBasePersistence(t *testing.T) {
 	require.NoError(t, err)
 	fmt.Printf("SELECT after reopen result: %+v\n", result)
 	fmt.Printf("SELECT after reopen length: %d\n", len(result))
-	
+
 	if len(result) == 0 {
 		fmt.Println("ERROR: No results after reopen - data did not persist!")
 		t.Fatal("Data did not persist across reopens")
 	}
-	
+
 	if arr, ok := result[0].([]interface{}); ok {
 		fmt.Printf("Array length after reopen: %d\n", len(arr))
 		if len(arr) == 0 {

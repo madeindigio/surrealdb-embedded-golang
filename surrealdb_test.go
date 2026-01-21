@@ -1,10 +1,11 @@
 package surrealdb_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
-	surrealdb "github.com/yourusername/surrealdb-embedded"
+	surrealdb "github.com/madeindigio/surrealdb-embedded-golang"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -70,8 +71,8 @@ func TestCreate(t *testing.T) {
 	require.NoError(t, err)
 
 	data := map[string]interface{}{
-		"name": "John Doe",
-		"age":  30,
+		"name":  "John Doe",
+		"age":   30,
 		"email": "john@example.com",
 	}
 
@@ -318,8 +319,12 @@ func TestConcurrentOperations(t *testing.T) {
 	require.NoError(t, err)
 
 	// Note: This test is basic. In production, you'd want more thorough concurrency testing
-	// The current implementation uses a global runtime, so concurrent operations should work
-
+	// The current implementation uses a global runtime, so concurrent operations should work.
+	//
+	// SurrealDB 3.x reports optimistic transaction conflicts to the caller instead of
+	// swallowing them (2.x statement errors were lost in the FFI layer), so concurrent
+	// writers must retry on "Transaction conflict". Callers such as Remembrances need the
+	// same retry loop.
 	done := make(chan bool, 10)
 
 	for i := 0; i < 10; i++ {
@@ -328,7 +333,13 @@ func TestConcurrentOperations(t *testing.T) {
 				"name": "Concurrent User",
 				"id":   id,
 			}
-			_, err := db.Create("person", data)
+			var err error
+			for attempt := 0; attempt < 5; attempt++ {
+				_, err = db.Create("person", data)
+				if err == nil || !strings.Contains(err.Error(), "Transaction conflict") {
+					break
+				}
+			}
 			assert.NoError(t, err)
 			done <- true
 		}(i)
@@ -356,10 +367,17 @@ func TestErrorHandling(t *testing.T) {
 	_, err = db.Query("SELECT * FROM", nil)
 	assert.Error(t, err, "Incomplete query should return error")
 
-	// Try to select from non-existent table (should work but return empty)
-	result, err := db.Query("SELECT * FROM nonexistent_table", nil)
-	assert.NoError(t, err, "Query non-existent table should not error")
-	assert.Equal(t, 0, len(result), "Non-existent table should return empty result")
+	// SurrealDB 3.x: selecting from a table that was never defined is an error
+	// ("The table 'x' does not exist"), where 2.x returned an empty result set.
+	_, err = db.Query("SELECT * FROM nonexistent_table", nil)
+	assert.Error(t, err, "SurrealDB 3.x errors on a missing table")
+
+	// A table that exists but holds no rows still returns an empty result set.
+	_, err = db.Query("CREATE empty_table:seed SET n = 1; DELETE empty_table;", nil)
+	require.NoError(t, err)
+	result, err := db.Query("SELECT * FROM empty_table", nil)
+	assert.NoError(t, err, "Query on an existing empty table should not error")
+	assert.Equal(t, 0, len(result), "Empty table should return empty result")
 }
 
 func TestMultipleInstances(t *testing.T) {

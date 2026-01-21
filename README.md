@@ -2,6 +2,27 @@
 
 A Go wrapper for embedded SurrealDB with support for multiple storage backends.
 
+## SurrealDB version
+
+The native library embeds the **`surrealdb` crate 3.2.4** (SurrealDB 3.x line). The C ABI and
+the JSON string results are unchanged, but SurrealDB 3.x changes behaviour that callers must
+follow:
+
+- `MTREE` vector indexes were removed. Use `DEFINE INDEX ... HNSW DIMENSION n DIST COSINE`.
+- `SEARCH ANALYZER` became `FULLTEXT ANALYZER` in `DEFINE INDEX`.
+- Selecting from a table that was never defined is an error instead of an empty result.
+- `SCHEMAFULL` tables reject unknown fields instead of dropping them.
+- Statement errors now reach the Go caller (the 2.x port turned them into an empty array), so
+  concurrent writers must retry on `Transaction conflict`.
+- Record ids serialise as `table:id` strings and datetimes as RFC 3339 strings.
+- A 2.x data directory cannot be opened by this library: export it with a 3.x binary
+  (`surreal v2 export --v3 ...`) and import it into a fresh 3.x datastore.
+
+`TestSurrealDB3xSemantics` in `surrealdb3x_test.go` pins these behaviours.
+
+Building the Rust library needs `libclang` (`libclang-dev`) for the RocksDB bindings, on top of
+`clang`, `cmake` and a C++ toolchain.
+
 ## Features
 
 - 🚀 **Multiple Storage Backends**:

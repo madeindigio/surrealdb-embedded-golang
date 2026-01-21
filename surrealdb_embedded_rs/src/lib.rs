@@ -1,11 +1,29 @@
-use serde_json;
-use std::collections::HashMap;
+//! C ABI for an embedded SurrealDB instance, used by the Go wrapper.
+//!
+//! Ported to the SurrealDB 3.x Rust SDK (crate `surrealdb` 3.2.x).
+//! The exported C surface is unchanged: 15 functions returning JSON strings.
+//!
+//! 3.x notes:
+//!   - `surrealdb::Value` no longer exists at the crate root; the value type
+//!     lives in `surrealdb::types` (crate `surrealdb-types`) and implements
+//!     `SurrealValue`.
+//!   - `Value::into_json_value()` performs the whole conversion to
+//!     `serde_json::Value`, so the hand written "unwrap the tagged enum"
+//!     helpers of the 2.x port are gone. Record ids serialise as
+//!     `table:id` strings and datetimes as RFC 3339 strings.
+//!   - `Query::bind` takes anything implementing `IntoVariables`; a
+//!     `serde_json::Value::Object` is accepted because `serde_json::Value`
+//!     implements `SurrealValue`.
+
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::collections::HashMap;
 use surrealdb::engine::local::{Db, Mem, RocksDb, SurrealKv};
+use surrealdb::types::Value;
 use surrealdb::Surreal;
-use surrealdb::Value;
 
 // Global database instance storage - unified type
 static DB_INSTANCES: OnceLock<Mutex<HashMap<i32, Arc<Surreal<Db>>>>> = OnceLock::new();
@@ -32,111 +50,80 @@ pub const SURREAL_ERR_INIT_FAILED: i32 = -3;
 pub const SURREAL_ERR_QUERY_FAILED: i32 = -4;
 pub const SURREAL_ERR_USE_FAILED: i32 = -5;
 
-/// Convert surrealdb::Value to serde_json::Value
-/// This unwraps the SurrealDB Value type and converts it to standard JSON
-/// without the enum variant tags that cause serialization issues
-fn value_to_json(value: Value) -> serde_json::Value {
-    //  First serialize to get a json value
-    match serde_json::to_value(&value) {
-        Ok(json_val) => unwrap_surrealdb_tagged(json_val),
-        Err(_) => serde_json::Value::Null,
+/// Look up a database handle.
+fn get_instance(handle: i32) -> Option<Arc<Surreal<Db>>> {
+    let instances = get_db_instances().lock().ok()?;
+    instances.get(&handle).cloned()
+}
+
+/// Read a C string argument into an owned `String`.
+///
+/// # Safety
+/// `ptr` must be a valid NUL terminated C string or null.
+unsafe fn cstr_to_string(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Move a Rust string into a C string owned by the caller.
+/// Interior NUL bytes are stripped so that this never fails.
+fn into_c_string(s: String) -> *mut c_char {
+    let sanitised = if s.as_bytes().contains(&0) {
+        s.replace('\0', "")
+    } else {
+        s
+    };
+    match CString::new(sanitised) {
+        Ok(c) => c.into_raw(),
+        Err(_) => std::ptr::null_mut(),
     }
 }
 
-/// Recursively unwrap SurrealDB's tagged value format
-/// Converts {"Array": [...]} to [...], {"Object": {...}} to {...}, etc.
-fn unwrap_surrealdb_tagged(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(mut obj) => {
-            // Check if this is a single-key wrapper (common for SurrealDB variants)
-            if obj.len() == 1 {
-                let (key, val) = obj.iter().next().unwrap();
-                match key.as_str() {
-                    "Array" => {
-                        // Unwrap array and recursively process each element
-                        if let serde_json::Value::Array(arr) = val {
-                            return serde_json::Value::Array(
-                                arr.iter()
-                                    .map(|v| unwrap_surrealdb_tagged(v.clone()))
-                                    .collect(),
-                            );
-                        }
-                    }
-                    "Object" => {
-                        // Unwrap object and recursively process each field
-                        if let serde_json::Value::Object(inner) = val {
-                            let mut unwrapped = serde_json::Map::new();
-                            for (k, v) in inner {
-                                unwrapped.insert(k.clone(), unwrap_surrealdb_tagged(v.clone()));
-                            }
-                            return serde_json::Value::Object(unwrapped);
-                        }
-                    }
-                    "Strand" => {
-                        // String value
-                        return val.clone();
-                    }
-                    "Number" => {
-                        // Number can have nested structure like {"Float": 123.456} or {"Int": 42}
-                        if let serde_json::Value::Object(num_obj) = val {
-                            if num_obj.len() == 1 {
-                                let (num_type, num_val) = num_obj.iter().next().unwrap();
-                                if num_type == "Float" || num_type == "Int" {
-                                    return num_val.clone();
-                                }
-                            }
-                        }
-                        return val.clone();
-                    }
-                    "Bool" => {
-                        return val.clone();
-                    }
-                    "None" | "Null" => {
-                        return serde_json::Value::Null;
-                    }
-                    "Thing" => {
-                        // Thing is a record ID, convert to {tb: "...", id: "..."}
-                        if let serde_json::Value::Object(thing) = val {
-                            let mut unwrapped = serde_json::Map::new();
-                            for (k, v) in thing {
-                                // The id might be wrapped in {"String": "..."}
-                                if k == "id" {
-                                    unwrapped.insert(k.clone(), unwrap_surrealdb_tagged(v.clone()));
-                                } else {
-                                    unwrapped.insert(k.clone(), v.clone());
-                                }
-                            }
-                            return serde_json::Value::Object(unwrapped);
-                        }
-                        return val.clone();
-                    }
-                    "String" => {
-                        // This is used inside Thing's id field
-                        return val.clone();
-                    }
-                    _ => {}
-                }
-            }
+/// Build the JSON error document returned to Go callers.
+fn error_json(message: impl std::fmt::Display) -> String {
+    JsonValue::Object({
+        let mut map = JsonMap::new();
+        map.insert("error".to_string(), JsonValue::String(message.to_string()));
+        map
+    })
+    .to_string()
+}
 
-            // Not a wrapper, process each value in the object recursively
-            for (_key, val) in obj.iter_mut() {
-                *val = unwrap_surrealdb_tagged(val.clone());
+/// Run a SurrealQL statement with optional variables and return the first
+/// statement result as a JSON string.
+fn run_query(handle: i32, query: &str, params: Option<JsonMap<String, JsonValue>>) -> *mut c_char {
+    let db_instance = match get_instance(handle) {
+        Some(db) => db,
+        None => return std::ptr::null_mut(),
+    };
+
+    let rt = get_runtime();
+    let result = rt.block_on(async {
+        let mut request = db_instance.query(query);
+        if let Some(params) = params {
+            if !params.is_empty() {
+                request = request.bind(JsonValue::Object(params));
             }
-            serde_json::Value::Object(obj)
         }
-        serde_json::Value::Array(arr) => {
-            // Process array elements recursively
-            serde_json::Value::Array(arr.into_iter().map(unwrap_surrealdb_tagged).collect())
+        request.await
+    });
+
+    match result {
+        Ok(mut response) => {
+            // `take::<Value>(0)` yields the raw value of the first statement.
+            let json = match response.take::<Value>(0) {
+                Ok(value) => value.into_json_value().to_string(),
+                Err(e) => error_json(e),
+            };
+            into_c_string(json)
         }
-        serde_json::Value::String(s) => {
-            // Special case: "None" should become null
-            if s == "None" {
-                return serde_json::Value::Null;
-            }
-            serde_json::Value::String(s)
-        }
-        // Other types (Number, Bool, Null) are already in standard format
-        other => other,
+        Err(e) => into_c_string(error_json(e)),
     }
 }
 
@@ -149,11 +136,10 @@ fn unwrap_surrealdb_tagged(value: serde_json::Value) -> serde_json::Value {
 /// Returns a handle (positive integer) on success, or negative error code on failure
 #[no_mangle]
 pub extern "C" fn surreal_init(url_ptr: *const c_char) -> i32 {
-    if url_ptr.is_null() {
-        return SURREAL_ERR_NULL_PTR;
-    }
-
-    let url = unsafe { CStr::from_ptr(url_ptr).to_string_lossy().into_owned() };
+    let url = match unsafe { cstr_to_string(url_ptr) } {
+        Some(url) => url,
+        None => return SURREAL_ERR_NULL_PTR,
+    };
     let rt = get_runtime();
 
     // Parse the URL and determine backend type
@@ -176,7 +162,6 @@ pub extern "C" fn surreal_init(url_ptr: *const c_char) -> i32 {
             .trim_start_matches("file:");
         rt.block_on(async { Surreal::new::<RocksDb>(path).await })
     } else {
-        // DEBUG: removed
         return SURREAL_ERR_INIT_FAILED;
     };
 
@@ -190,10 +175,7 @@ pub extern "C" fn surreal_init(url_ptr: *const c_char) -> i32 {
             instances.insert(handle, Arc::new(db));
             handle
         }
-        Err(e) => {
-            // DEBUG: removed
-            SURREAL_ERR_INIT_FAILED
-        }
+        Err(_) => SURREAL_ERR_INIT_FAILED,
     }
 }
 
@@ -202,7 +184,8 @@ pub extern "C" fn surreal_init(url_ptr: *const c_char) -> i32 {
 /// DEPRECATED: Use surreal_init("memory") instead
 #[no_mangle]
 pub extern "C" fn surreal_init_mem() -> i32 {
-    surreal_init(CString::new("memory").unwrap().as_ptr())
+    let url = CString::new("memory").unwrap();
+    surreal_init(url.as_ptr())
 }
 
 /// Initialize an embedded SurrealDB instance with RocksDB backend
@@ -211,13 +194,15 @@ pub extern "C" fn surreal_init_mem() -> i32 {
 /// DEPRECATED: Use surreal_init("rocksdb://path") instead
 #[no_mangle]
 pub extern "C" fn surreal_init_rocksdb(path_ptr: *const c_char) -> i32 {
-    if path_ptr.is_null() {
-        return SURREAL_ERR_NULL_PTR;
-    }
-
-    let path = unsafe { CStr::from_ptr(path_ptr).to_string_lossy().into_owned() };
-    let url = format!("rocksdb://{}", path);
-    surreal_init(CString::new(url).unwrap().as_ptr())
+    let path = match unsafe { cstr_to_string(path_ptr) } {
+        Some(path) => path,
+        None => return SURREAL_ERR_NULL_PTR,
+    };
+    let url = match CString::new(format!("rocksdb://{}", path)) {
+        Ok(url) => url,
+        Err(_) => return SURREAL_ERR_INIT_FAILED,
+    };
+    surreal_init(url.as_ptr())
 }
 
 /// Select namespace and database to use
@@ -227,19 +212,17 @@ pub extern "C" fn surreal_init_rocksdb(path_ptr: *const c_char) -> i32 {
 /// Returns SURREAL_OK on success, or negative error code on failure
 #[no_mangle]
 pub extern "C" fn surreal_use(handle: i32, ns_ptr: *const c_char, db_ptr: *const c_char) -> i32 {
-    if ns_ptr.is_null() || db_ptr.is_null() {
-        return SURREAL_ERR_NULL_PTR;
-    }
+    let (ns, db_name) = match (unsafe { cstr_to_string(ns_ptr) }, unsafe {
+        cstr_to_string(db_ptr)
+    }) {
+        (Some(ns), Some(db)) => (ns, db),
+        _ => return SURREAL_ERR_NULL_PTR,
+    };
 
-    let instances = get_db_instances().lock().unwrap();
-    let db_instance = match instances.get(&handle) {
-        Some(db) => db.clone(),
+    let db_instance = match get_instance(handle) {
+        Some(db) => db,
         None => return SURREAL_ERR_INVALID_HANDLE,
     };
-    drop(instances);
-
-    let ns = unsafe { CStr::from_ptr(ns_ptr).to_string_lossy().into_owned() };
-    let db_name = unsafe { CStr::from_ptr(db_ptr).to_string_lossy().into_owned() };
 
     let rt = get_runtime();
     let result = rt.block_on(async {
@@ -249,10 +232,7 @@ pub extern "C" fn surreal_use(handle: i32, ns_ptr: *const c_char, db_ptr: *const
 
     match result {
         Ok(_) => SURREAL_OK,
-        Err(e) => {
-            // DEBUG: removed
-            SURREAL_ERR_USE_FAILED
-        }
+        Err(_) => SURREAL_ERR_USE_FAILED,
     }
 }
 
@@ -262,131 +242,18 @@ pub extern "C" fn surreal_use(handle: i32, ns_ptr: *const c_char, db_ptr: *const
 /// Returns JSON result string on success, or NULL on failure
 #[no_mangle]
 pub extern "C" fn surreal_query(handle: i32, query_ptr: *const c_char) -> *mut c_char {
-    if query_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    let instances = get_db_instances().lock().unwrap();
-    let db_instance = match instances.get(&handle) {
-        Some(db) => db.clone(),
+    let query = match unsafe { cstr_to_string(query_ptr) } {
+        Some(query) => query,
         None => return std::ptr::null_mut(),
     };
-    drop(instances);
 
-    let query = unsafe { CStr::from_ptr(query_ptr).to_string_lossy().into_owned() };
-    // DEBUG: removed
-
-    let rt = get_runtime();
-    let result = rt.block_on(async { db_instance.query(&query).await });
-    // DEBUG: removed
-
-    match result {
-        Ok(mut response) => {
-            // DEBUG: removed
-
-            // The Response contains the results wrapped in Array(Array([...]))
-            // We need to take the OUTER Value which will be like Array(...)
-            let json_result = match response.take::<Value>(0) {
-                Ok(outer_value) => {
-                    // DEBUG: removed
-                    // Convert the whole thing
-                    let json_value = value_to_json(outer_value);
-                    match serde_json::to_string(&json_value) {
-                        Ok(json) => {
-                            // DEBUG: removed
-                            json
-                        }
-                        Err(e) => {
-                            // DEBUG: removed
-                            "[]".to_string()
-                        }
-                    }
-                }
-                Err(e) => {
-                    // DEBUG: removed
-                    "[]".to_string()
-                }
-            };
-
-            // DEBUG: removed
-            CString::new(json_result).unwrap().into_raw()
-        }
-        Err(e) => {
-            // DEBUG: removed
-            let error_json = format!(r#"{{"error": "{}"}}"#, e);
-            CString::new(error_json).unwrap().into_raw()
-        }
-    }
-}
-
-/// Normalize SurrealDB JSON format to standard JSON
-/// Removes 'f' suffix from float numbers and fixes other SurrealDB-specific formatting
-fn normalize_surrealdb_json(json: &str) -> String {
-    // Replace float suffix 'f' with nothing (e.g., "0.412f" -> "0.412")
-    // Use regex-like pattern matching
-    let result = json.to_string();
-
-    // Handle patterns like: 0.123f, 1.0f, etc.
-    // We need to be careful to only match float literals, not 'f' in strings
-    let mut normalized = String::with_capacity(result.len());
-    let mut chars = result.chars().peekable();
-    let mut in_string = false;
-    let mut escape_next = false;
-
-    while let Some(ch) = chars.next() {
-        if escape_next {
-            normalized.push(ch);
-            escape_next = false;
-            continue;
-        }
-
-        if ch == '\\' && in_string {
-            escape_next = true;
-            normalized.push(ch);
-            continue;
-        }
-
-        if ch == '"' {
-            in_string = !in_string;
-            normalized.push(ch);
-            continue;
-        }
-
-        // If we're in a string, just copy the character
-        if in_string {
-            normalized.push(ch);
-            continue;
-        }
-
-        // Check if this is a float suffix 'f'
-        if ch == 'f' {
-            // Look back to see if previous character is a digit or '.'
-            if let Some(last_ch) = normalized.chars().last() {
-                if last_ch.is_ascii_digit() || last_ch == '.' {
-                    // Check if next char is not alphanumeric (to avoid matching 'from', 'for', etc.)
-                    if let Some(&next_ch) = chars.peek() {
-                        if !next_ch.is_alphanumeric() && next_ch != '_' {
-                            // Skip the 'f' suffix
-                            continue;
-                        }
-                    } else {
-                        // End of string, skip the 'f'
-                        continue;
-                    }
-                }
-            }
-        }
-
-        normalized.push(ch);
-    }
-
-    normalized
+    run_query(handle, &query, None)
 }
 
 /// Execute a SurrealQL query with parameters and return result as JSON string
 /// handle: Database handle from init functions
 /// query: SurrealQL query string
-/// params: JSON string containing query parameters
+/// params: JSON object string containing query parameters
 /// Returns JSON result string on success, or NULL on failure
 #[no_mangle]
 pub extern "C" fn surreal_query_with_params(
@@ -394,64 +261,20 @@ pub extern "C" fn surreal_query_with_params(
     query_ptr: *const c_char,
     params_ptr: *const c_char,
 ) -> *mut c_char {
-    if query_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    let instances = get_db_instances().lock().unwrap();
-    let db_instance = match instances.get(&handle) {
-        Some(db) => db.clone(),
+    let query = match unsafe { cstr_to_string(query_ptr) } {
+        Some(query) => query,
         None => return std::ptr::null_mut(),
     };
-    drop(instances);
 
-    let query = unsafe { CStr::from_ptr(query_ptr).to_string_lossy().into_owned() };
-
-    let params: HashMap<String, serde_json::Value> = if params_ptr.is_null() {
-        HashMap::new()
-    } else {
-        let params_str = unsafe { CStr::from_ptr(params_ptr).to_string_lossy().into_owned() };
-        serde_json::from_str(&params_str).unwrap_or_default()
+    let params: JsonMap<String, JsonValue> = match unsafe { cstr_to_string(params_ptr) } {
+        Some(raw) => match serde_json::from_str::<JsonValue>(&raw) {
+            Ok(JsonValue::Object(map)) => map,
+            _ => JsonMap::new(),
+        },
+        None => JsonMap::new(),
     };
 
-    let rt = get_runtime();
-    let result = rt.block_on(async {
-        let mut q = db_instance.query(&query);
-
-        for (key, value) in params {
-            q = q.bind((key, value));
-        }
-
-        q.await
-    });
-
-    match result {
-        Ok(mut response) => {
-            let json_result = match response.take::<Value>(0) {
-                Ok(outer_value) => {
-                    // DEBUG: removed
-                    let json_value = value_to_json(outer_value);
-                    match serde_json::to_string(&json_value) {
-                        Ok(json) => json,
-                        Err(e) => {
-                            // DEBUG: removed
-                            "[]".to_string()
-                        }
-                    }
-                }
-                Err(e) => {
-                    // DEBUG: removed
-                    "[]".to_string()
-                }
-            };
-
-            CString::new(json_result).unwrap().into_raw()
-        }
-        Err(e) => {
-            let error_json = format!(r#"{{"error": "{}"}}"#, e);
-            CString::new(error_json).unwrap().into_raw()
-        }
-    }
+    run_query(handle, &query, Some(params))
 }
 
 /// Select all records from a table or a specific record
@@ -460,14 +283,12 @@ pub extern "C" fn surreal_query_with_params(
 /// Returns JSON result string on success, or NULL on failure
 #[no_mangle]
 pub extern "C" fn surreal_select(handle: i32, resource_ptr: *const c_char) -> *mut c_char {
-    if resource_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
+    let resource = match unsafe { cstr_to_string(resource_ptr) } {
+        Some(resource) => resource,
+        None => return std::ptr::null_mut(),
+    };
 
-    let resource = unsafe { CStr::from_ptr(resource_ptr).to_string_lossy().into_owned() };
-    let query = format!("SELECT * FROM {}", resource);
-
-    surreal_query(handle, CString::new(query).unwrap().as_ptr())
+    run_query(handle, &format!("SELECT * FROM {}", resource), None)
 }
 
 /// Create a record in the database
@@ -481,15 +302,18 @@ pub extern "C" fn surreal_create(
     resource_ptr: *const c_char,
     data_ptr: *const c_char,
 ) -> *mut c_char {
-    if resource_ptr.is_null() || data_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
+    let (resource, data) = match (unsafe { cstr_to_string(resource_ptr) }, unsafe {
+        cstr_to_string(data_ptr)
+    }) {
+        (Some(resource), Some(data)) => (resource, data),
+        _ => return std::ptr::null_mut(),
+    };
 
-    let resource = unsafe { CStr::from_ptr(resource_ptr).to_string_lossy().into_owned() };
-    let data = unsafe { CStr::from_ptr(data_ptr).to_string_lossy().into_owned() };
-
-    let query = format!("CREATE {} CONTENT {}", resource, data);
-    surreal_query(handle, CString::new(query).unwrap().as_ptr())
+    run_query(
+        handle,
+        &format!("CREATE {} CONTENT {}", resource, data),
+        None,
+    )
 }
 
 /// Update a record in the database (replaces entire content)
@@ -503,15 +327,18 @@ pub extern "C" fn surreal_update(
     resource_ptr: *const c_char,
     data_ptr: *const c_char,
 ) -> *mut c_char {
-    if resource_ptr.is_null() || data_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
+    let (resource, data) = match (unsafe { cstr_to_string(resource_ptr) }, unsafe {
+        cstr_to_string(data_ptr)
+    }) {
+        (Some(resource), Some(data)) => (resource, data),
+        _ => return std::ptr::null_mut(),
+    };
 
-    let resource = unsafe { CStr::from_ptr(resource_ptr).to_string_lossy().into_owned() };
-    let data = unsafe { CStr::from_ptr(data_ptr).to_string_lossy().into_owned() };
-
-    let query = format!("UPDATE {} CONTENT {}", resource, data);
-    surreal_query(handle, CString::new(query).unwrap().as_ptr())
+    run_query(
+        handle,
+        &format!("UPDATE {} CONTENT {}", resource, data),
+        None,
+    )
 }
 
 /// Merge data into a record (partial update)
@@ -525,15 +352,14 @@ pub extern "C" fn surreal_merge(
     resource_ptr: *const c_char,
     data_ptr: *const c_char,
 ) -> *mut c_char {
-    if resource_ptr.is_null() || data_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
+    let (resource, data) = match (unsafe { cstr_to_string(resource_ptr) }, unsafe {
+        cstr_to_string(data_ptr)
+    }) {
+        (Some(resource), Some(data)) => (resource, data),
+        _ => return std::ptr::null_mut(),
+    };
 
-    let resource = unsafe { CStr::from_ptr(resource_ptr).to_string_lossy().into_owned() };
-    let data = unsafe { CStr::from_ptr(data_ptr).to_string_lossy().into_owned() };
-
-    let query = format!("UPDATE {} MERGE {}", resource, data);
-    surreal_query(handle, CString::new(query).unwrap().as_ptr())
+    run_query(handle, &format!("UPDATE {} MERGE {}", resource, data), None)
 }
 
 /// Delete records from database
@@ -542,14 +368,12 @@ pub extern "C" fn surreal_merge(
 /// Returns JSON result string on success, or NULL on failure
 #[no_mangle]
 pub extern "C" fn surreal_delete(handle: i32, resource_ptr: *const c_char) -> *mut c_char {
-    if resource_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
+    let resource = match unsafe { cstr_to_string(resource_ptr) } {
+        Some(resource) => resource,
+        None => return std::ptr::null_mut(),
+    };
 
-    let resource = unsafe { CStr::from_ptr(resource_ptr).to_string_lossy().into_owned() };
-    let query = format!("DELETE FROM {}", resource);
-
-    surreal_query(handle, CString::new(query).unwrap().as_ptr())
+    run_query(handle, &format!("DELETE FROM {}", resource), None)
 }
 
 /// Insert one or more records with specified IDs
@@ -563,15 +387,14 @@ pub extern "C" fn surreal_insert(
     table_ptr: *const c_char,
     data_ptr: *const c_char,
 ) -> *mut c_char {
-    if table_ptr.is_null() || data_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
+    let (table, data) = match (unsafe { cstr_to_string(table_ptr) }, unsafe {
+        cstr_to_string(data_ptr)
+    }) {
+        (Some(table), Some(data)) => (table, data),
+        _ => return std::ptr::null_mut(),
+    };
 
-    let table = unsafe { CStr::from_ptr(table_ptr).to_string_lossy().into_owned() };
-    let data = unsafe { CStr::from_ptr(data_ptr).to_string_lossy().into_owned() };
-
-    let query = format!("INSERT INTO {} {}", table, data);
-    surreal_query(handle, CString::new(query).unwrap().as_ptr())
+    run_query(handle, &format!("INSERT INTO {} {}", table, data), None)
 }
 
 /// Upsert a record (create or update)
@@ -585,15 +408,18 @@ pub extern "C" fn surreal_upsert(
     resource_ptr: *const c_char,
     data_ptr: *const c_char,
 ) -> *mut c_char {
-    if resource_ptr.is_null() || data_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
+    let (resource, data) = match (unsafe { cstr_to_string(resource_ptr) }, unsafe {
+        cstr_to_string(data_ptr)
+    }) {
+        (Some(resource), Some(data)) => (resource, data),
+        _ => return std::ptr::null_mut(),
+    };
 
-    let resource = unsafe { CStr::from_ptr(resource_ptr).to_string_lossy().into_owned() };
-    let data = unsafe { CStr::from_ptr(data_ptr).to_string_lossy().into_owned() };
-
-    let query = format!("UPSERT {} CONTENT {}", resource, data);
-    surreal_query(handle, CString::new(query).unwrap().as_ptr())
+    run_query(
+        handle,
+        &format!("UPSERT {} CONTENT {}", resource, data),
+        None,
+    )
 }
 
 /// Get version information
@@ -601,12 +427,10 @@ pub extern "C" fn surreal_upsert(
 /// Returns JSON string with version info, or NULL on failure
 #[no_mangle]
 pub extern "C" fn surreal_version(handle: i32) -> *mut c_char {
-    let instances = get_db_instances().lock().unwrap();
-    let db_instance = match instances.get(&handle) {
-        Some(db) => db.clone(),
+    let db_instance = match get_instance(handle) {
+        Some(db) => db,
         None => return std::ptr::null_mut(),
     };
-    drop(instances);
 
     let rt = get_runtime();
     let result = rt.block_on(async { db_instance.version().await });
@@ -616,7 +440,7 @@ pub extern "C" fn surreal_version(handle: i32) -> *mut c_char {
             let version_json = serde_json::json!({
                 "version": version.to_string()
             });
-            CString::new(version_json.to_string()).unwrap().into_raw()
+            into_c_string(version_json.to_string())
         }
         Err(_) => std::ptr::null_mut(),
     }
@@ -627,8 +451,9 @@ pub extern "C" fn surreal_version(handle: i32) -> *mut c_char {
 /// Returns SURREAL_OK on success
 #[no_mangle]
 pub extern "C" fn surreal_close(handle: i32) -> i32 {
-    let mut instances = get_db_instances().lock().unwrap();
-    instances.remove(&handle);
+    if let Ok(mut instances) = get_db_instances().lock() {
+        instances.remove(&handle);
+    }
     SURREAL_OK
 }
 

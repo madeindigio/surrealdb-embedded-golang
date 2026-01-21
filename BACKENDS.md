@@ -158,7 +158,14 @@ The library requires the following features to be enabled:
 - `kv-rocksdb`: RocksDB storage (requires C++ compiler and RocksDB libraries)
 - `kv-surrealkv`: SurrealKV storage
 
-These are all enabled by default in the `Cargo.toml`.
+These are all enabled by default in the `Cargo.toml`. The feature names are unchanged in the
+`surrealdb` 3.2.x crate, but the crate's own default features (`protocol-ws`, `rustls`) are
+now disabled: the wrapper only embeds local engines, so the WebSocket and TLS stacks would be
+dead weight.
+
+Persisted data: SurrealDB 3.x refuses to open a datastore written by 2.x ("This storage
+contains data from a previous SurrealDB version"). Migrate with `surreal v2 export --v3` from a
+3.x binary, then `surreal import` into a fresh 3.x datastore.
 
 ### Build Requirements
 

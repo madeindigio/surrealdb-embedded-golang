@@ -1,5 +1,5 @@
-use surrealdb_embedded_rs::*;
 use std::ffi::{CStr, CString};
+use surrealdb_embedded_rs::*;
 
 #[test]
 fn test_create_and_select() {
@@ -22,7 +22,7 @@ fn test_create_and_select() {
         let result_str = CStr::from_ptr(result_ptr).to_string_lossy();
         println!("Create result: {}", result_str);
         surreal_free_string(result_ptr);
-        
+
         assert_ne!(result_str, "[]", "Create should return data");
 
         // Select records
