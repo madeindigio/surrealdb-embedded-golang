@@ -1,199 +1,97 @@
-# SurrealDB Embedded - Multiple Backend Support
+# SurrealDB Embedded - Storage Backends
 
-This library now supports multiple storage backends for SurrealDB embedded instances.
+The library embeds SurrealDB 4 (`surrealdb` crate 4.0.1) with two storage
+engines: in-memory and SurrealKV. SurrealDB 4 removed the RocksDB engine.
 
-## Supported Backends
+## URLs
 
-### 1. Memory (In-Memory)
-- **URL Scheme**: `memory`
-- **Use Case**: Testing, temporary data, fast operations
-- **Persistence**: No (data is lost when the instance is closed)
+| URL | Engine | Notes |
+|-----|--------|-------|
+| `memory`, `memory://`, `mem://` | Memory | Data is lost when the instance is closed |
+| `surrealkv://PATH`, `surrealkv:PATH` | SurrealKV | Persistent |
+| `PATH` (no scheme) | SurrealKV | Persistent |
+| `file://PATH`, `rocksdb://PATH` | SurrealKV | Kept so existing callers keep working |
 
-### 2. RocksDB
-- **URL Scheme**: `rocksdb://path` or `rocksdb:path`
-- **Use Case**: Production, high-performance persistent storage
-- **Persistence**: Yes (data is stored on disk)
-- **Legacy**: Also supports `file://path` (deprecated)
+A leading `~` in the path is expanded to the home directory by the Go wrapper.
+Any other scheme (for example `ws://`) fails with `ErrInitFailed`.
 
-### 3. SurrealKV
-- **URL Scheme**: `surrealkv://path` or `surrealkv:path`
-- **Use Case**: Modern alternative to RocksDB, native SurrealDB storage engine
-- **Persistence**: Yes (data is stored on disk)
-- **Note**: This is SurrealDB's own key-value store implementation
+## Stores written by older releases
 
-## Usage Examples
+Before a path is opened, the library looks at what it holds. This check
+matters because SurrealKV 1.x migrates RocksDB and SurrealKV v0.x directories
+in place as soon as it opens them; the check refuses them first, so a refused
+store is never modified.
 
-### Method 1: Using URL strings (Recommended)
+| The path holds | Default result | With `ExperimentalUpgradeFrom3x` |
+|----------------|----------------|----------------------------------|
+| A RocksDB store (`CURRENT` names an existing `MANIFEST-*`) | `ErrRocksDBStore`, code `-10`, message prefix `UNSUPPORTED_STORAGE_ROCKSDB:` | Same: refused |
+| A SurrealKV store written by SurrealDB 3.x or earlier | `ErrOutdatedStorage3x`, code `-11`, message prefix `OUTDATED_STORAGE_3X:` | Upgraded in place (one way) |
+| A SurrealDB 4 store, or nothing | Opened | Opened |
+
+To move a RocksDB store to SurrealDB 4, export it with a SurrealDB 3.x binary
+and import it into a SurrealKV store (remembrances-mcp: `migrate-v4`).
+
+The in-place upgrade of a 3.x SurrealKV store is experimental in SurrealDB 4.0
+and one way: SurrealDB 3.x cannot open the store afterwards. Take a backup
+first.
 
 ```go
-import surrealdb "github.com/yourusername/surrealdb-embedded"
-
-// Memory backend
-db, err := surrealdb.NewFromURL("memory")
-
-// RocksDB backend
-db, err := surrealdb.NewFromURL("rocksdb:///var/data/mydb")
-
-// SurrealKV backend
 db, err := surrealdb.NewFromURL("surrealkv:///var/data/mydb")
-```
-
-### Method 2: Using specific constructors
-
-```go
-// Memory backend
-db, err := surrealdb.NewMemory()
-
-// RocksDB backend
-db, err := surrealdb.NewRocksDB("/var/data/mydb")
-
-// SurrealKV backend
-db, err := surrealdb.NewSurrealKV("/var/data/mydb")
-```
-
-### Method 3: Using Config struct
-
-```go
-// Memory backend
-db, err := surrealdb.New(surrealdb.Config{
-    Backend: surrealdb.Memory,
-})
-
-// RocksDB backend
-db, err := surrealdb.New(surrealdb.Config{
-    Backend: surrealdb.RocksDB,
-    Path:    "/var/data/mydb",
-})
-
-// SurrealKV backend
-db, err := surrealdb.New(surrealdb.Config{
-    Backend: surrealdb.SurrealKV,
-    Path:    "/var/data/mydb",
-})
-```
-
-## Complete Example
-
-```go
-package main
-
-import (
-    "fmt"
-    "log"
-    
-    surrealdb "github.com/yourusername/surrealdb-embedded"
-)
-
-func main() {
-    // Create a SurrealKV database
-    db, err := surrealdb.NewFromURL("surrealkv://./data/mydb")
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer db.Close()
-    
-    // Use namespace and database
-    if err := db.Use("myapp", "production"); err != nil {
-        log.Fatal(err)
-    }
-    
-    // Create a record
-    person := map[string]interface{}{
-        "name": "John Doe",
-        "age":  30,
-        "email": "john@example.com",
-    }
-    
-    result, err := db.Create("person:john", person)
-    if err != nil {
-        log.Fatal(err)
-    }
-    
-    fmt.Printf("Created: %+v\n", result)
-    
-    // Query records
-    people, err := db.Query("SELECT * FROM person", nil)
-    if err != nil {
-        log.Fatal(err)
-    }
-    
-    fmt.Printf("People: %+v\n", people)
+switch {
+case errors.Is(err, surrealdb.ErrRocksDBStore):
+    // export with 3.x, import into SurrealKV
+case errors.Is(err, surrealdb.ErrOutdatedStorage3x):
+    // back up, then:
+    db, err = surrealdb.NewFromURLWithOptions("surrealkv:///var/data/mydb",
+        surrealdb.InitOptions{ExperimentalUpgradeFrom3x: true})
 }
 ```
 
-## Performance Considerations
-
-### Memory
-- **Pros**: Fastest, no I/O overhead
-- **Cons**: No persistence, limited by RAM
-
-### RocksDB
-- **Pros**: Battle-tested, good performance, compression
-- **Cons**: C++ dependency, larger binary size
-
-### SurrealKV
-- **Pros**: Pure Rust, optimized for SurrealDB, smaller binary
-- **Cons**: Newer, less battle-tested than RocksDB
-
-## Migration Between Backends
-
-To migrate data between backends, use the export/import functionality:
+## Go API
 
 ```go
-// Export from one backend
-sourceDB, _ := surrealdb.NewRocksDB("./old_data")
-sourceDB.Use("myapp", "production")
-// ... export logic ...
+surrealdb.NewFromURL(url)                    // see the URL table
+surrealdb.NewFromURLWithOptions(url, opts)   // opts: InitOptions{ExperimentalUpgradeFrom3x}
+surrealdb.NewMemory()
+surrealdb.NewSurrealKV(path)
+surrealdb.New(surrealdb.Config{Backend: surrealdb.SurrealKV, Path: path})
+surrealdb.EngineVersion()                    // "4.0.1", no open database needed
 
-// Import to another backend
-targetDB, _ := surrealdb.NewSurrealKV("./new_data")
-targetDB.Use("myapp", "production")
-// ... import logic ...
+// Deprecated, kept for compatibility: open SurrealKV at path.
+surrealdb.NewRocksDB(path)
+surrealdb.New(surrealdb.Config{Backend: surrealdb.RocksDB, Path: path})
 ```
 
-## Building
+## C ABI
 
-The library requires the following features to be enabled:
-- `kv-mem`: In-memory storage
-- `kv-rocksdb`: RocksDB storage (requires C++ compiler and RocksDB libraries)
-- `kv-surrealkv`: SurrealKV storage
+The 3.x exports are kept with the same signatures. `surreal_init_rocksdb`
+opens SurrealKV at the path (with the same checks) and prints a deprecation
+notice to stderr.
 
-These are all enabled by default in the `Cargo.toml`. The feature names are unchanged in the
-`surrealdb` 3.2.x crate, but the crate's own default features (`protocol-ws`, `rustls`) are
-now disabled: the wrapper only embeds local engines, so the WebSocket and TLS stacks would be
-dead weight.
+New in 4.x:
 
-Persisted data: SurrealDB 3.x refuses to open a datastore written by 2.x ("This storage
-contains data from a previous SurrealDB version"). Migrate with `surreal v2 export --v3` from a
-3.x binary, then `surreal import` into a fresh 3.x datastore.
+```c
+// Like surreal_init; options is a JSON object or NULL/"":
+// {"experimental_upgrade_from_3x": true}
+int   surreal_init_with_options(const char* url, const char* options);
+// Message of the last failed surreal_init* call, or NULL. Process wide.
+// Free with surreal_free_string.
+char* surreal_last_error(void);
+// {"version":"4.0.1"}; needs no handle. Free with surreal_free_string.
+char* surreal_engine_version(void);
+```
 
-### Build Requirements
+Error codes: `-1` null pointer, `-2` invalid handle, `-3` init failed,
+`-4` query failed, `-5` use failed, `-10` RocksDB store, `-11` store written by
+SurrealDB 3.x.
 
-- **RocksDB**: Requires `clang`, `cmake`, and standard build tools
-- **SurrealKV**: Pure Rust, no additional dependencies
+## Testing
 
-## Troubleshooting
+```bash
+make test                     # all tests; the 3.x fixture tests skip
+make fixtures-3x              # write 3.x stores with a 3.x checkout (SURREALDB_3X_DIR)
+make test-3x                  # refusal and upgrade tests on copies of those stores
+```
 
-### Error: "Unsupported database URL"
-Make sure you're using one of the supported URL schemes: `memory`, `rocksdb://`, `surrealkv://`
-
-### Error: "path is required for X backend"
-File-based backends (RocksDB, SurrealKV) require a path to be specified.
-
-### Error initializing database
-Check that:
-1. The path exists and is writable (for file-based backends)
-2. You have sufficient permissions
-3. The path is not already in use by another process
-
-## Future Backends
-
-The architecture supports adding more backends in the future:
-- TiKV (distributed)
-- FoundationDB
-- SurrealCS (cloud storage)
-
-To add support for these, update:
-1. `Cargo.toml` - Add feature flags
-2. `lib.rs` (Rust) - Add URL parsing and initialization
-3. `surrealdb.go` (Go) - Add constants and helper functions
+`storage4_test.go` covers the URL table, the function families, the RocksDB
+check and the 3.x fixtures; `backend_test.go` covers CRUD on each URL form.

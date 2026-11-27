@@ -4,31 +4,41 @@ A Go wrapper for embedded SurrealDB with support for multiple storage backends.
 
 ## SurrealDB version
 
-The native library embeds the **`surrealdb` crate 3.2.4** (SurrealDB 3.x line). The C ABI and
-the JSON string results are unchanged, but SurrealDB 3.x changes behaviour that callers must
-follow:
+The native library embeds the **`surrealdb` crate 4.0.1** (SurrealDB 4) with the in-memory and
+SurrealKV engines. SurrealDB 4 has **no RocksDB engine**:
+
+- `rocksdb://`, `file://` and plain paths open SurrealKV, so existing callers keep working.
+- A path that already holds a RocksDB store is refused untouched (`ErrRocksDBStore`, error
+  prefix `UNSUPPORTED_STORAGE_ROCKSDB:`). Export it with a 3.x binary and import it into SurrealKV.
+- A SurrealKV store written by SurrealDB 3.x is refused untouched (`ErrOutdatedStorage3x`, prefix
+  `OUTDATED_STORAGE_3X:`) unless `InitOptions{ExperimentalUpgradeFrom3x: true}` asks for the
+  experimental, one-way in-place upgrade. Take a backup first.
+- `EngineVersion()` returns the embedded engine version (`"4.0.1"`).
+
+See [BACKENDS.md](BACKENDS.md) for the URL table, the error contract and the C ABI.
+
+SurrealQL behaviour that changed in 3.x and holds in 4.x:
 
 - `MTREE` vector indexes were removed. Use `DEFINE INDEX ... HNSW DIMENSION n DIST COSINE`.
 - `SEARCH ANALYZER` became `FULLTEXT ANALYZER` in `DEFINE INDEX`.
 - Selecting from a table that was never defined is an error instead of an empty result.
 - `SCHEMAFULL` tables reject unknown fields instead of dropping them.
-- Statement errors now reach the Go caller (the 2.x port turned them into an empty array), so
-  concurrent writers must retry on `Transaction conflict`.
+- Statement errors reach the Go caller, so concurrent writers must retry on
+  `Transaction conflict`.
 - Record ids serialise as `table:id` strings and datetimes as RFC 3339 strings.
-- A 2.x data directory cannot be opened by this library: export it with a 3.x binary
-  (`surreal v2 export --v3 ...`) and import it into a fresh 3.x datastore.
 
-`TestSurrealDB3xSemantics` in `surrealdb3x_test.go` pins these behaviours.
+`TestSurrealDB4Semantics` in `surrealdb4_test.go` pins these behaviours.
 
-Building the Rust library needs `libclang` (`libclang-dev`) for the RocksDB bindings, on top of
-`clang`, `cmake` and a C++ toolchain.
+The Rust crate builds with the **stable** toolchain (`surrealdb_embedded_rs/rust-toolchain.toml`):
+nightly 1.101 fails to compile `surrealdb-diskann`. No RocksDB means no C++ or `libclang`
+dependency for the storage engine.
 
 ## Features
 
 - 🚀 **Multiple Storage Backends**:
   - **Memory**: Fast in-memory storage for testing and temporary data
-  - **RocksDB**: High-performance persistent storage
-  - **SurrealKV**: Native SurrealDB storage engine (fastest persistent option)
+  - **SurrealKV**: Native SurrealDB storage engine (persistent)
+  - `rocksdb://` and `file://` URLs are accepted for compatibility and open SurrealKV
 
 - 🔧 **Flexible Initialization**: Three ways to create database instances
 - 🔄 **Full CRUD Operations**: Create, Read, Update, Delete
@@ -42,7 +52,7 @@ Building the Rust library needs `libclang` (`libclang-dev`) for the RocksDB bind
 
 - Go 1.16 or higher
 - Rust toolchain (for building the native library)
-- For RocksDB: `clang`, `cmake`, and standard build tools
+- `clang` and standard build tools
 
 ### Build
 
@@ -114,11 +124,12 @@ func main() {
 // Memory backend
 db, err := surrealdb.NewFromURL("memory")
 
-// RocksDB backend
-db, err := surrealdb.NewFromURL("rocksdb://./data/mydb")
-
 // SurrealKV backend
 db, err := surrealdb.NewFromURL("surrealkv://./data/mydb")
+
+// Experimental in-place upgrade of a store written by SurrealDB 3.x (back it up first)
+db, err := surrealdb.NewFromURLWithOptions("surrealkv://./data/mydb",
+    surrealdb.InitOptions{ExperimentalUpgradeFrom3x: true})
 ```
 
 ### Method 2: Specific Constructors
@@ -126,9 +137,6 @@ db, err := surrealdb.NewFromURL("surrealkv://./data/mydb")
 ```go
 // Memory
 db, err := surrealdb.NewMemory()
-
-// RocksDB
-db, err := surrealdb.NewRocksDB("./data/mydb")
 
 // SurrealKV
 db, err := surrealdb.NewSurrealKV("./data/mydb")
@@ -140,12 +148,6 @@ db, err := surrealdb.NewSurrealKV("./data/mydb")
 // Memory
 db, err := surrealdb.New(surrealdb.Config{
     Backend: surrealdb.Memory,
-})
-
-// RocksDB
-db, err := surrealdb.New(surrealdb.Config{
-    Backend: surrealdb.RocksDB,
-    Path:    "./data/mydb",
 })
 
 // SurrealKV
@@ -299,34 +301,15 @@ LD_LIBRARY_PATH="../surrealdb_embedded_rs/target/release:$LD_LIBRARY_PATH" go ru
 
 ## Backend Comparison
 
-| Feature | Memory | RocksDB | SurrealKV |
-|---------|--------|---------|-----------|
-| Persistence | ❌ No | ✅ Yes | ✅ Yes |
-| Speed | ⚡ Fastest | 🚀 Fast | 🚀 Very Fast |
-| Memory Usage | High | Low | Low |
-| Setup Complexity | None | Medium | Low |
-| Production Ready | Testing only | ✅ Yes | ✅ Yes |
-| Dependencies | None | C++ libs | None |
+| Feature | Memory | SurrealKV |
+|---------|--------|-----------|
+| Persistence | ❌ No | ✅ Yes |
+| Speed | ⚡ Fastest | 🚀 Fast |
+| Production Ready | Testing only | ✅ Yes |
+| Dependencies | None | None (pure Rust) |
 
-### When to Use Each Backend
-
-**Memory**:
-- Unit tests
-- Temporary data
-- Development
-- Prototyping
-
-**RocksDB**:
-- Production applications
-- High write throughput
-- Battle-tested reliability
-- Large datasets
-
-**SurrealKV**:
-- Production applications
-- Best performance for SurrealDB
-- Pure Rust (smaller binary)
-- Modern alternative to RocksDB
+**Memory**: unit tests, temporary data, prototyping.
+**SurrealKV**: everything persistent. It is the only persistent engine in SurrealDB 4.
 
 ## Performance Tips
 
@@ -351,7 +334,7 @@ export LD_LIBRARY_PATH="$(pwd)/surrealdb_embedded_rs/target/release:$LD_LIBRARY_
 ```
 error: path is required for X backend
 ```
-**Solution**: File-based backends (RocksDB, SurrealKV) require a path:
+**Solution**: SurrealKV requires a path:
 ```go
 db, err := surrealdb.NewSurrealKV("./data/mydb") // ✅ Correct
 db, err := surrealdb.NewSurrealKV("")            // ❌ Error
@@ -363,8 +346,7 @@ error: failed to compile surrealdb_embedded_rs
 ```
 **Solution**: Make sure you have all dependencies:
 ```bash
-# For RocksDB support
-sudo apt-get install clang cmake librocksdb-dev
+sudo apt-get install clang build-essential
 
 # Rebuild
 cd surrealdb_embedded_rs
@@ -389,7 +371,6 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ## Acknowledgments
 
 - [SurrealDB](https://surrealdb.com/) - The database powering this library
-- [RocksDB](https://rocksdb.org/) - High-performance storage engine
 - [SurrealKV](https://github.com/surrealdb/surrealkv) - Native SurrealDB storage
 
 ## Support
