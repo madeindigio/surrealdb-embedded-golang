@@ -1,27 +1,31 @@
 //! C ABI for an embedded SurrealDB instance, used by the Go wrapper.
 //!
-//! Ported to the SurrealDB 3.x Rust SDK (crate `surrealdb` 3.2.x).
-//! The exported C surface is unchanged: 15 functions returning JSON strings.
+//! Built on the SurrealDB 4.x Rust SDK (crate `surrealdb` 4.0.x) with the
+//! `kv-mem` and `kv-surrealkv` engines; SurrealDB 4 has no RocksDB engine.
+//! The 3.x exported C surface is kept; 4.x adds `surreal_init_with_options`,
+//! `surreal_last_error` and `surreal_engine_version`.
 //!
-//! 3.x notes:
-//!   - `surrealdb::Value` no longer exists at the crate root; the value type
-//!     lives in `surrealdb::types` (crate `surrealdb-types`) and implements
-//!     `SurrealValue`.
-//!   - `Value::into_json_value()` performs the whole conversion to
-//!     `serde_json::Value`, so the hand written "unwrap the tagged enum"
-//!     helpers of the 2.x port are gone. Record ids serialise as
-//!     `table:id` strings and datetimes as RFC 3339 strings.
+//! Notes:
+//!   - The value type lives in `surrealdb::types` and
+//!     `Value::into_json_value()` performs the whole conversion to
+//!     `serde_json::Value`. Record ids serialise as `table:id` strings and
+//!     datetimes as RFC 3339 strings.
 //!   - `Query::bind` takes anything implementing `IntoVariables`; a
-//!     `serde_json::Value::Object` is accepted because `serde_json::Value`
-//!     implements `SurrealValue`.
+//!     `serde_json::Value::Object` is accepted.
+//!   - Opening a directory with SurrealKV runs SurrealKV's automatic
+//!     migrations of RocksDB and SurrealKV v0.x stores. The init functions
+//!     check the directory first, so such stores are refused untouched.
 
 use std::ffi::{CStr, CString};
+use std::io::Read;
 use std::os::raw::c_char;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::HashMap;
-use surrealdb::engine::local::{Db, Mem, RocksDb, SurrealKv};
+use surrealdb::engine::local::{Db, Mem, SurrealKv};
+use surrealdb::opt::Config;
 use surrealdb::types::Value;
 use surrealdb::Surreal;
 
@@ -49,6 +53,22 @@ pub const SURREAL_ERR_INVALID_HANDLE: i32 = -2;
 pub const SURREAL_ERR_INIT_FAILED: i32 = -3;
 pub const SURREAL_ERR_QUERY_FAILED: i32 = -4;
 pub const SURREAL_ERR_USE_FAILED: i32 = -5;
+/// The path holds a RocksDB store (SurrealDB 4 has no RocksDB engine).
+pub const SURREAL_ERR_ROCKSDB_STORE: i32 = -10;
+/// The store was last written by SurrealDB 3.x and the upgrade is not enabled.
+pub const SURREAL_ERR_OUTDATED_3X: i32 = -11;
+
+/// Version of the `surrealdb` crate this library embeds (set by build.rs).
+const SURREALDB_VERSION: &str = env!("SURREALDB_CRATE_VERSION");
+
+// Message of the last failed init, for `surreal_last_error`.
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_last_error(message: Option<String>) {
+    if let Ok(mut last) = LAST_ERROR.lock() {
+        *last = message;
+    }
+}
 
 /// Look up a database handle.
 fn get_instance(handle: i32) -> Option<Arc<Surreal<Db>>> {
@@ -127,56 +147,229 @@ fn run_query(handle: i32, query: &str, params: Option<JsonMap<String, JsonValue>
     }
 }
 
-/// Initialize an embedded SurrealDB instance with the specified URL
-/// The URL determines the backend type:
-///   - "memory" -> In-memory database
-///   - "rocksdb://path" or "rocksdb:path" -> RocksDB backend
-///   - "surrealkv://path" or "surrealkv:path" -> SurrealKV backend
-///   - "file://path" or "file:path" -> Deprecated, uses RocksDB
-/// Returns a handle (positive integer) on success, or negative error code on failure
-#[no_mangle]
-pub extern "C" fn surreal_init(url_ptr: *const c_char) -> i32 {
-    let url = match unsafe { cstr_to_string(url_ptr) } {
-        Some(url) => url,
-        None => return SURREAL_ERR_NULL_PTR,
-    };
-    let rt = get_runtime();
+/// Error string prefix for a directory that holds a RocksDB store. SurrealDB 4
+/// has no RocksDB engine; the only way forward is an export with a 3.x binary
+/// and an import into SurrealKV (remembrances-mcp `migrate-v4`).
+pub const PREFIX_ROCKSDB: &str = "UNSUPPORTED_STORAGE_ROCKSDB:";
+/// Error string prefix for a store last written by SurrealDB 3.x (or earlier)
+/// that SurrealDB 4 refuses unless the experimental in-place upgrade is enabled.
+pub const PREFIX_OUTDATED_3X: &str = "OUTDATED_STORAGE_3X:";
 
-    // Parse the URL and determine backend type
-    let result = if url == "memory" {
-        rt.block_on(async { Surreal::new::<Mem>(()).await })
-    } else if url.starts_with("rocksdb://") || url.starts_with("rocksdb:") {
-        let path = url
-            .trim_start_matches("rocksdb://")
-            .trim_start_matches("rocksdb:");
-        rt.block_on(async { Surreal::new::<RocksDb>(path).await })
-    } else if url.starts_with("surrealkv://") || url.starts_with("surrealkv:") {
-        let path = url
-            .trim_start_matches("surrealkv://")
-            .trim_start_matches("surrealkv:");
-        rt.block_on(async { Surreal::new::<SurrealKv>(path).await })
-    } else if url.starts_with("file://") || url.starts_with("file:") {
-        // Deprecated: file:// maps to rocksdb://
-        let path = url
-            .trim_start_matches("file://")
-            .trim_start_matches("file:");
-        rt.block_on(async { Surreal::new::<RocksDb>(path).await })
+/// Options accepted by `surreal_init_with_options` as a JSON object.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitOptions {
+    /// Upgrade a store last written by SurrealDB 3.x in place. One way: the
+    /// store cannot be opened by 3.x afterwards. Take a backup first.
+    #[serde(default)]
+    experimental_upgrade_from_3x: bool,
+}
+
+/// Where an init URL points.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Memory,
+    SurrealKv(String),
+}
+
+/// Error of a failed init: the negative code returned to C and the message
+/// kept for `surreal_last_error`.
+struct InitError {
+    code: i32,
+    message: String,
+}
+
+impl InitError {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Map an init URL to a target.
+///
+///   - "memory", "mem://", "mem:"                        -> in-memory
+///   - "surrealkv://p", "file://p", "rocksdb://p", "p"   -> SurrealKV at p
+///     (the single-colon forms "surrealkv:p", "file:p", "rocksdb:p" too)
+///
+/// `rocksdb` and `file` are kept so that existing callers keep working; both
+/// open SurrealKV because SurrealDB 4 has no RocksDB engine.
+fn parse_target(url: &str) -> Result<Target, InitError> {
+    if url == "memory" || url == "mem://" || url == "mem:" {
+        return Ok(Target::Memory);
+    }
+    let mut path = url;
+    for scheme in ["surrealkv", "file", "rocksdb"] {
+        if let Some(rest) = url.strip_prefix(scheme).and_then(|r| r.strip_prefix(':')) {
+            path = rest.strip_prefix("//").unwrap_or(rest);
+            break;
+        }
+    }
+    if path == url && url.contains("://") {
+        return Err(InitError::new(
+            SURREAL_ERR_INIT_FAILED,
+            format!("unsupported URL scheme in {url:?}: use memory, mem://, surrealkv://PATH or a plain path"),
+        ));
+    }
+    if path.is_empty() {
+        return Err(InitError::new(SURREAL_ERR_INIT_FAILED, format!("missing path in {url:?}")));
+    }
+    Ok(Target::SurrealKv(path.to_string()))
+}
+
+/// True when `dir` holds a RocksDB store: `CURRENT` names a `MANIFEST-*` file
+/// that exists (the same rule SurrealKV uses before it migrates one).
+fn is_rocksdb_store(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("CURRENT"))
+        .ok()
+        .map(|s| s.trim_end_matches(['\n', '\r']).to_string())
+        .filter(|name| name.starts_with("MANIFEST-"))
+        .is_some_and(|name| dir.join(name).is_file())
+}
+
+/// True when `dir` holds a SurrealKV store in the v0.x on-disk format
+/// (manifest format version 1), which every SurrealDB 3.x release wrote.
+fn is_surrealkv_v0_store(dir: &Path) -> bool {
+    let manifest = dir.join("manifest").join(format!("{:020}.manifest", 0));
+    match std::fs::File::open(manifest) {
+        Ok(mut f) => {
+            let mut version = [0u8; 2];
+            f.read_exact(&mut version).is_ok() && u16::from_be_bytes(version) == 1
+        }
+        Err(_) => false,
+    }
+}
+
+/// Checks a path before it is opened. Opening runs SurrealKV's automatic
+/// migrations, which rewrite RocksDB and SurrealKV v0.x stores, so a store
+/// that must be refused is refused here, with nothing read but a few bytes.
+fn check_store(path: &str, opts: &InitOptions) -> Result<(), InitError> {
+    let dir = Path::new(path);
+    if is_rocksdb_store(dir) {
+        return Err(InitError::new(
+            SURREAL_ERR_ROCKSDB_STORE,
+            format!(
+                "{PREFIX_ROCKSDB} {path} holds a RocksDB store, which SurrealDB 4 cannot open. \
+                 Export it with SurrealDB 3.x and import it into SurrealKV \
+                 (remembrances-mcp migrate-v4). The files were not touched"
+            ),
+        ));
+    }
+    if !opts.experimental_upgrade_from_3x && is_surrealkv_v0_store(dir) {
+        return Err(InitError::new(
+            SURREAL_ERR_OUTDATED_3X,
+            format!(
+                "{PREFIX_OUTDATED_3X} {path} holds a SurrealKV store written by SurrealDB 3.x \
+                 or earlier. Migrate it (remembrances-mcp migrate-v4), or take a backup and \
+                 open it with experimental_upgrade_from_3x (one way). The files were not touched"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Turn an error of `Surreal::new` into an init error, recognising SurrealDB's
+/// refusal of a store last written by 3.x.
+fn open_error(path: &str, e: surrealdb::Error) -> InitError {
+    let text = e.to_string();
+    if text.contains("SURREAL_EXPERIMENTAL_UPGRADE_FROM_3X") {
+        InitError::new(
+            SURREAL_ERR_OUTDATED_3X,
+            format!("{PREFIX_OUTDATED_3X} {path}: {text}"),
+        )
     } else {
-        return SURREAL_ERR_INIT_FAILED;
+        InitError::new(SURREAL_ERR_INIT_FAILED, text)
+    }
+}
+
+/// Open a database and register it under a new handle.
+fn init_with(url: &str, opts: &InitOptions) -> Result<i32, InitError> {
+    let target = parse_target(url)?;
+    let mut config = Config::new();
+    if opts.experimental_upgrade_from_3x {
+        config = config.datastore_option("experimental_upgrade_from_3x", true);
+    }
+    let rt = get_runtime();
+    let db = match &target {
+        Target::Memory => rt
+            .block_on(async { Surreal::new::<Mem>(config).await })
+            .map_err(|e| InitError::new(SURREAL_ERR_INIT_FAILED, e.to_string()))?,
+        Target::SurrealKv(path) => {
+            check_store(path, opts)?;
+            rt.block_on(async { Surreal::new::<SurrealKv>((path.as_str(), config)).await })
+                .map_err(|e| open_error(path, e))?
+        }
     };
 
-    match result {
-        Ok(db) => {
-            let mut next_handle = NEXT_HANDLE.lock().unwrap();
-            let handle = *next_handle;
-            *next_handle += 1;
+    let mut next_handle = NEXT_HANDLE.lock().unwrap();
+    let handle = *next_handle;
+    *next_handle += 1;
+    get_db_instances().lock().unwrap().insert(handle, Arc::new(db));
+    Ok(handle)
+}
 
-            let mut instances = get_db_instances().lock().unwrap();
-            instances.insert(handle, Arc::new(db));
+/// Record the outcome of an init call for `surreal_last_error`.
+fn finish_init(result: Result<i32, InitError>) -> i32 {
+    match result {
+        Ok(handle) => {
+            set_last_error(None);
             handle
         }
-        Err(_) => SURREAL_ERR_INIT_FAILED,
+        Err(e) => {
+            set_last_error(Some(e.message));
+            e.code
+        }
     }
+}
+
+/// Initialize an embedded SurrealDB instance with the specified URL.
+///
+///   - "memory", "mem://"                       -> in-memory database
+///   - "surrealkv://path", plain "path"         -> SurrealKV
+///   - "file://path", "rocksdb://path"          -> SurrealKV (kept for
+///     compatibility: SurrealDB 4 has no RocksDB engine)
+///
+/// A path that holds a RocksDB store fails with SURREAL_ERR_ROCKSDB_STORE, and
+/// a store written by SurrealDB 3.x with SURREAL_ERR_OUTDATED_3X; neither is
+/// modified. `surreal_last_error` returns the message of a failed init.
+/// Returns a handle (positive integer) on success, or a negative error code.
+#[no_mangle]
+pub extern "C" fn surreal_init(url_ptr: *const c_char) -> i32 {
+    let Some(url) = (unsafe { cstr_to_string(url_ptr) }) else {
+        set_last_error(Some("url is NULL".to_string()));
+        return SURREAL_ERR_NULL_PTR;
+    };
+    finish_init(init_with(&url, &InitOptions::default()))
+}
+
+/// Like `surreal_init`, with options given as a JSON object (NULL or "" means
+/// none). Supported: {"experimental_upgrade_from_3x": true} upgrades a store
+/// last written by SurrealDB 3.x in place. The upgrade is experimental and one
+/// way; take a backup first. RocksDB stores are refused either way.
+#[no_mangle]
+pub extern "C" fn surreal_init_with_options(
+    url_ptr: *const c_char,
+    options_ptr: *const c_char,
+) -> i32 {
+    let Some(url) = (unsafe { cstr_to_string(url_ptr) }) else {
+        set_last_error(Some("url is NULL".to_string()));
+        return SURREAL_ERR_NULL_PTR;
+    };
+    let options = unsafe { cstr_to_string(options_ptr) }.unwrap_or_default();
+    let opts = if options.trim().is_empty() {
+        InitOptions::default()
+    } else {
+        match serde_json::from_str::<InitOptions>(&options) {
+            Ok(opts) => opts,
+            Err(e) => {
+                set_last_error(Some(format!("invalid options JSON: {e}")));
+                return SURREAL_ERR_INIT_FAILED;
+            }
+        }
+    };
+    finish_init(init_with(&url, &opts))
 }
 
 /// Initialize an embedded SurrealDB instance with memory backend
@@ -184,25 +377,42 @@ pub extern "C" fn surreal_init(url_ptr: *const c_char) -> i32 {
 /// DEPRECATED: Use surreal_init("memory") instead
 #[no_mangle]
 pub extern "C" fn surreal_init_mem() -> i32 {
-    let url = CString::new("memory").unwrap();
-    surreal_init(url.as_ptr())
+    finish_init(init_with("memory", &InitOptions::default()))
 }
 
-/// Initialize an embedded SurrealDB instance with RocksDB backend
-/// path: The file path where the RocksDB data will be stored
-/// Returns a handle (positive integer) on success, or negative error code on failure
-/// DEPRECATED: Use surreal_init("rocksdb://path") instead
+/// DEPRECATED, kept for ABI compatibility: SurrealDB 4 has no RocksDB engine,
+/// so this opens SurrealKV at `path`, with the same checks as `surreal_init`
+/// (a path holding a RocksDB store is refused with SURREAL_ERR_ROCKSDB_STORE).
 #[no_mangle]
 pub extern "C" fn surreal_init_rocksdb(path_ptr: *const c_char) -> i32 {
-    let path = match unsafe { cstr_to_string(path_ptr) } {
-        Some(path) => path,
-        None => return SURREAL_ERR_NULL_PTR,
+    let Some(path) = (unsafe { cstr_to_string(path_ptr) }) else {
+        set_last_error(Some("path is NULL".to_string()));
+        return SURREAL_ERR_NULL_PTR;
     };
-    let url = match CString::new(format!("rocksdb://{}", path)) {
-        Ok(url) => url,
-        Err(_) => return SURREAL_ERR_INIT_FAILED,
-    };
-    surreal_init(url.as_ptr())
+    eprintln!(
+        "surrealdb_embedded: surreal_init_rocksdb is deprecated; SurrealDB 4 has no RocksDB \
+         engine, opening SurrealKV at {path}"
+    );
+    finish_init(init_with(&format!("surrealkv://{path}"), &InitOptions::default()))
+}
+
+/// Message of the last failed init call (`surreal_init*`), or NULL if the last
+/// init succeeded or none failed yet. Process wide, not per thread, because Go
+/// may run consecutive cgo calls of one goroutine on different threads. The
+/// caller frees the string with `surreal_free_string`.
+#[no_mangle]
+pub extern "C" fn surreal_last_error() -> *mut c_char {
+    match LAST_ERROR.lock().ok().and_then(|e| e.clone()) {
+        Some(message) => into_c_string(message),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Version of the embedded SurrealDB engine, as JSON {"version":"4.0.1"}.
+/// Needs no open database. Free with `surreal_free_string`.
+#[no_mangle]
+pub extern "C" fn surreal_engine_version() -> *mut c_char {
+    into_c_string(serde_json::json!({ "version": SURREALDB_VERSION }).to_string())
 }
 
 /// Select namespace and database to use
@@ -466,5 +676,70 @@ pub extern "C" fn surreal_free_string(s: *mut c_char) {
         unsafe {
             let _ = CString::from_raw(s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kv(p: &str) -> Target {
+        Target::SurrealKv(p.to_string())
+    }
+
+    #[test]
+    fn parse_target_maps_every_scheme() {
+        for url in ["memory", "mem://", "mem:"] {
+            assert_eq!(parse_target(url).ok(), Some(Target::Memory), "{url}");
+        }
+        for (url, path) in [
+            ("surrealkv:///data/db", "/data/db"),
+            ("surrealkv:rel/db", "rel/db"),
+            ("file:///data/db", "/data/db"),
+            ("rocksdb:///data/db", "/data/db"),
+            ("rocksdb:rel", "rel"),
+            ("/data/db", "/data/db"),
+            ("rel/db", "rel/db"),
+        ] {
+            assert_eq!(parse_target(url).ok(), Some(kv(path)), "{url}");
+        }
+        assert!(parse_target("ws://localhost:8000").is_err());
+        assert!(parse_target("surrealkv://").is_err());
+    }
+
+    #[test]
+    fn rocksdb_store_detection() {
+        let dir = std::env::temp_dir().join(format!("sdb-rocks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_rocksdb_store(&dir));
+        std::fs::write(dir.join("CURRENT"), "MANIFEST-000005\n").unwrap();
+        assert!(!is_rocksdb_store(&dir), "CURRENT alone is not enough");
+        std::fs::write(dir.join("MANIFEST-000005"), "x").unwrap();
+        assert!(is_rocksdb_store(&dir));
+        let err = check_store(dir.to_str().unwrap(), &InitOptions::default()).unwrap_err();
+        assert_eq!(err.code, SURREAL_ERR_ROCKSDB_STORE);
+        assert!(err.message.starts_with(PREFIX_ROCKSDB));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn surrealkv_v0_detection() {
+        let dir = std::env::temp_dir().join(format!("sdb-skv0-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("manifest")).unwrap();
+        let manifest = dir.join("manifest").join(format!("{:020}.manifest", 0));
+        std::fs::write(&manifest, [0u8, 1, 0, 0]).unwrap();
+        let err = check_store(dir.to_str().unwrap(), &InitOptions::default()).unwrap_err();
+        assert_eq!(err.code, SURREAL_ERR_OUTDATED_3X);
+        assert!(err.message.starts_with(PREFIX_OUTDATED_3X));
+        let upgrade = InitOptions { experimental_upgrade_from_3x: true };
+        assert!(check_store(dir.to_str().unwrap(), &upgrade).is_ok());
+        std::fs::write(&manifest, [0u8, 3, 0, 0]).unwrap();
+        assert!(check_store(dir.to_str().unwrap(), &InitOptions::default()).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn engine_version_is_4() {
+        assert!(SURREALDB_VERSION.starts_with("4."), "{SURREALDB_VERSION}");
     }
 }

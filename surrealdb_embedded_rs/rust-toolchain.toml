@@ -1,0 +1,4 @@
+[toolchain]
+# SurrealDB 4.0.1 (surrealdb-diskann 0.61) does not compile on nightly 1.101
+# (2026-10-20); stable 1.99 builds it.
+channel = "stable"
