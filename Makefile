@@ -1,4 +1,4 @@
-.PHONY: all build build-rust build-go test clean install help examples deps check-deps
+.PHONY: all build build-rust build-go test test-3x fixtures-3x clean install help examples deps check-deps
 
 # Default target
 all: check-deps build test
@@ -21,6 +21,8 @@ help:
 	@echo "  test        - Run all Go tests"
 	@echo "  test-v      - Run tests with verbose output"
 	@echo "  bench       - Run benchmarks"
+	@echo "  fixtures-3x - Write SurrealDB 3.x stores (needs a 3.x checkout, SURREALDB_3X_DIR)"
+	@echo "  test-3x     - Run the 3.x store refusal/upgrade tests on those fixtures"
 	@echo ""
 	@echo "Examples:"
 	@echo "  examples    - Run all examples"
@@ -96,6 +98,28 @@ dev:
 test: build
 	@echo "Running tests..."
 	@go test -v
+
+# Stores written by SurrealDB 3.x, used by the 3.x storage tests. They are made
+# with a 3.x checkout of this repository (branch surrealdb-3x, Rust library
+# built) and written outside the repository. The generator is built with a
+# temporary module file that points at that checkout.
+SURREALDB_3X_DIR ?= $(abspath ../surrealdb-embedded)
+FIXTURES_3X ?= /tmp/surrealdb-embedded-fixtures-3x
+FIXTURE_TOOL ?= /tmp/surrealdb-embedded-fixture3x
+
+fixtures-3x:
+	@test -f $(SURREALDB_3X_DIR)/surrealdb_embedded_rs/target/release/libsurrealdb_embedded_rs.so || \
+		{ echo "ERROR: build the 3.x library in $(SURREALDB_3X_DIR) first"; exit 1; }
+	@test ! -e $(FIXTURES_3X) || { echo "ERROR: $(FIXTURES_3X) exists; remove it or set FIXTURES_3X"; exit 1; }
+	@cp tools/fixture3x/go.mod $(FIXTURE_TOOL).mod
+	@go mod edit -replace github.com/madeindigio/surrealdb-embedded-golang=$(SURREALDB_3X_DIR) $(FIXTURE_TOOL).mod
+	@cd tools/fixture3x && go mod tidy -modfile=$(FIXTURE_TOOL).mod >/dev/null && \
+		go build -modfile=$(FIXTURE_TOOL).mod -o $(FIXTURE_TOOL) .
+	@LD_LIBRARY_PATH=$(SURREALDB_3X_DIR)/surrealdb_embedded_rs/target/release $(FIXTURE_TOOL) $(FIXTURES_3X)
+
+# Run the 3.x storage tests against the fixtures (copies are opened, never the originals)
+test-3x: build
+	@SURREALDB_3X_FIXTURES=$(FIXTURES_3X) go test -v -run 'Test(RocksDB3xFixtureRefused|SurrealKV3xFixture)' .
 
 # Run tests with verbose output
 test-v: build

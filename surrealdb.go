@@ -15,9 +15,14 @@ package surrealdb
 #define SURREAL_ERR_INIT_FAILED -3
 #define SURREAL_ERR_QUERY_FAILED -4
 #define SURREAL_ERR_USE_FAILED -5
+#define SURREAL_ERR_ROCKSDB_STORE -10
+#define SURREAL_ERR_OUTDATED_3X -11
 
 // Function declarations
 extern int surreal_init(const char* url);
+extern int surreal_init_with_options(const char* url, const char* options);
+extern char* surreal_last_error();
+extern char* surreal_engine_version();
 extern int surreal_init_mem();
 extern int surreal_init_rocksdb(const char* path);
 extern int surreal_use(int handle, const char* ns, const char* db);
@@ -39,6 +44,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"unsafe"
 )
@@ -50,7 +56,24 @@ var (
 	ErrInitFailed    = errors.New("database initialization failed")
 	ErrQueryFailed   = errors.New("query execution failed")
 	ErrUseFailed     = errors.New("use namespace/database failed")
+	// ErrRocksDBStore is returned when the path holds a RocksDB store.
+	// SurrealDB 4 has no RocksDB engine: export the data with SurrealDB 3.x
+	// and import it into SurrealKV. The files are not modified.
+	ErrRocksDBStore = errors.New("UNSUPPORTED_STORAGE_ROCKSDB")
+	// ErrOutdatedStorage3x is returned when the store was last written by
+	// SurrealDB 3.x and InitOptions.ExperimentalUpgradeFrom3x is not set.
+	// The files are not modified.
+	ErrOutdatedStorage3x = errors.New("OUTDATED_STORAGE_3X")
 )
+
+// InitOptions are the options of NewFromURLWithOptions.
+type InitOptions struct {
+	// ExperimentalUpgradeFrom3x upgrades a store last written by SurrealDB 3.x
+	// in place. The upgrade is experimental and one way: SurrealDB 3.x cannot
+	// open the store afterwards. Take a backup first. RocksDB stores are
+	// refused either way.
+	ExperimentalUpgradeFrom3x bool `json:"experimental_upgrade_from_3x,omitempty"`
+}
 
 // DB represents an embedded SurrealDB instance
 type DB struct {
@@ -63,7 +86,9 @@ type BackendType int
 const (
 	// Memory backend stores data in memory only
 	Memory BackendType = iota
-	// RocksDB backend persists data to disk using RocksDB
+	// RocksDB is kept for compatibility. Deprecated: SurrealDB 4 has no
+	// RocksDB engine; this backend opens SurrealKV at the path, and a path
+	// that holds a RocksDB store fails with ErrRocksDBStore.
 	RocksDB
 	// SurrealKV backend persists data using SurrealKV engine
 	SurrealKV
@@ -72,39 +97,74 @@ const (
 // Config holds database configuration
 type Config struct {
 	Backend BackendType
-	Path    string // Path for file-based backends (RocksDB, SurrealKV)
+	Path    string // Path for file-based backends (SurrealKV)
 }
 
-// NewFromURL creates a new embedded SurrealDB instance from a URL string
+// NewFromURL creates a new embedded SurrealDB instance from a URL string.
 // Supported URLs:
-//   - "memory" - In-memory database
-//   - "rocksdb://path/to/db" - RocksDB backend
-//   - "surrealkv://path/to/db" - SurrealKV backend
-//   - "file://path/to/db" - Deprecated, uses RocksDB
-func newFromURLDirect(url string) (*DB, error) {
-	cURL := C.CString(url)
-	defer C.free(unsafe.Pointer(cURL))
+//   - "memory", "memory://", "mem://" - in-memory database
+//   - "surrealkv://path", "path"      - SurrealKV
+//   - "file://path", "rocksdb://path" - SurrealKV (kept for compatibility;
+//     SurrealDB 4 has no RocksDB engine)
+//
+// A leading "~" in the path is expanded to the home directory. A path that
+// holds a RocksDB store fails with ErrRocksDBStore, and a store last written
+// by SurrealDB 3.x with ErrOutdatedStorage3x; neither is modified.
+func NewFromURL(url string) (*DB, error) {
+	return NewFromURLWithOptions(url, InitOptions{})
+}
 
-	handle := int(C.surreal_init(cURL))
+// NewFromURLWithOptions is NewFromURL with options, such as the experimental
+// in-place upgrade of a store last written by SurrealDB 3.x.
+func NewFromURLWithOptions(url string, opts InitOptions) (*DB, error) {
+	options, err := json.Marshal(opts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal options: %w", err)
+	}
+	cURL := C.CString(normalizeURL(url))
+	defer C.free(unsafe.Pointer(cURL))
+	cOptions := C.CString(string(options))
+	defer C.free(unsafe.Pointer(cOptions))
+
+	handle := int(C.surreal_init_with_options(cURL, cOptions))
 	if handle < 0 {
-		return nil, handleError(handle)
+		return nil, initError(handle)
 	}
 	return &DB{handle: handle}, nil
 }
 
 // NewMemory creates a new in-memory embedded SurrealDB instance
 func NewMemory() (*DB, error) {
-	return newFromURLDirect("memory")
+	return NewFromURL("memory")
 }
 
-// NewRocksDB creates a new embedded SurrealDB instance with RocksDB backend
+// NewRocksDB is kept for compatibility. Deprecated: SurrealDB 4 has no
+// RocksDB engine; this opens SurrealKV at path, and a path that holds a
+// RocksDB store fails with ErrRocksDBStore. Use NewSurrealKV.
 func NewRocksDB(path string) (*DB, error) {
-	return newFromURLDirect(fmt.Sprintf("rocksdb://%s", path))
+	return NewFromURL("surrealkv://" + path)
 }
 
 // NewSurrealKV creates a new embedded SurrealDB instance with SurrealKV backend
 func NewSurrealKV(path string) (*DB, error) {
-	return newFromURLDirect(fmt.Sprintf("surrealkv://%s", path))
+	return NewFromURL("surrealkv://" + path)
+}
+
+// EngineVersion returns the version of the embedded SurrealDB engine, such as
+// "4.0.1". It needs no open database.
+func EngineVersion() string {
+	result := C.surreal_engine_version()
+	if result == nil {
+		return ""
+	}
+	defer C.surreal_free_string(result)
+	var v struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal([]byte(C.GoString(result)), &v); err != nil {
+		return ""
+	}
+	return v.Version
 }
 
 // New creates a new embedded SurrealDB instance with the specified configuration
@@ -116,7 +176,7 @@ func New(config Config) (*DB, error) {
 		if config.Path == "" {
 			return nil, errors.New("path is required for RocksDB backend")
 		}
-		return NewRocksDB(config.Path)
+		return NewRocksDB(config.Path) //nolint:staticcheck // kept for compatibility
 	case SurrealKV:
 		if config.Path == "" {
 			return nil, errors.New("path is required for SurrealKV backend")
@@ -372,6 +432,26 @@ func (db *DB) Close() error {
 
 // Helper functions
 
+// initError builds the error of a failed init call from its code and the
+// message the library kept for it.
+func initError(code int) error {
+	var message string
+	if msg := C.surreal_last_error(); msg != nil {
+		message = C.GoString(msg)
+		C.surreal_free_string(msg)
+	}
+	base := handleError(code)
+	if message == "" {
+		return base
+	}
+	// The storage errors carry their prefix ("OUTDATED_STORAGE_3X:"), which is
+	// the text of the sentinel: keep it once, at the start of the message.
+	if rest, ok := strings.CutPrefix(message, base.Error()); ok {
+		return fmt.Errorf("%w%s", base, rest)
+	}
+	return fmt.Errorf("%w: %s", base, message)
+}
+
 func handleError(code int) error {
 	switch code {
 	case -1:
@@ -384,6 +464,10 @@ func handleError(code int) error {
 		return ErrQueryFailed
 	case -5:
 		return ErrUseFailed
+	case -10:
+		return ErrRocksDBStore
+	case -11:
+		return ErrOutdatedStorage3x
 	default:
 		return fmt.Errorf("unknown error code: %d", code)
 	}
@@ -406,103 +490,20 @@ func parseResult(jsonStr string) (interface{}, error) {
 	return result, nil
 }
 
-// NewFromURL creates a new embedded SurrealDB instance from a URL string.
-// Supported URL schemes:
-//   - memory:// - In-memory backend
-//   - rocksdb://path - RocksDB persistent backend
-//   - surrealkv://path - SurrealKV backend (alias for RocksDB)
-//   - file://path - File-based backend (alias for RocksDB)
-//
-// Examples:
-//   - "memory://"
-//   - "rocksdb:///path/to/db"
-//   - "surrealkv:///home/user/data/mydb"
-//   - "rocksdb://./relative/path"
-func NewFromURL(url string) (*DB, error) {
-	// Parse the URL scheme
-	scheme, path := parseURL(url)
-	
-	switch scheme {
-	case "memory", "mem":
-		return NewMemory()
-	case "rocksdb", "surrealkv", "file":
-		if path == "" {
-			return nil, errors.New("path is required for persistent backends")
-		}
-		// Expand ~ to home directory
-		path = expandHome(path)
-		return NewRocksDB(path)
-	case "":
-		// No scheme, treat as RocksDB path
-		return NewRocksDB(expandHome(url))
-	default:
-		return nil, fmt.Errorf("unsupported URL scheme: %s", scheme)
+// normalizeURL maps "memory://" to "memory" and expands a leading "~" in the
+// path of a URL ("~/db", "surrealkv://~/db") to the home directory.
+func normalizeURL(url string) string {
+	if url == "memory://" || url == "memory:" {
+		return "memory"
 	}
-}
-
-// parseURL extracts scheme and path from a URL string
-func parseURL(url string) (scheme, path string) {
-	// Look for :// separator
-	if idx := indexOf(url, "://"); idx != -1 {
-		scheme = url[:idx]
-		path = url[idx+3:]
-	} else if idx := indexOf(url, ":"); idx != -1 && idx < 10 {
-		// Also support scheme: without //
-		scheme = url[:idx]
-		path = url[idx+1:]
-	} else {
-		// No scheme found
-		path = url
+	scheme, path := "", url
+	if i := strings.Index(url, "://"); i >= 0 {
+		scheme, path = url[:i+3], url[i+3:]
 	}
-	
-	// Remove leading slashes from path for absolute paths
-	// e.g., "rocksdb:///path" -> path="/path"
-	// but keep relative paths as-is
-	return scheme, path
-}
-
-// indexOf returns the index of substr in s, or -1 if not found
-func indexOf(s, substr string) int {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return i
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			path = home + path[1:]
 		}
 	}
-	return -1
-}
-
-// expandHome expands ~ to the user's home directory
-func expandHome(path string) string {
-	if len(path) == 0 {
-		return path
-	}
-	if path[0] == '~' {
-		if home := getHomeDir(); home != "" {
-			if len(path) == 1 {
-				return home
-			}
-			if path[1] == '/' {
-				return home + path[1:]
-			}
-		}
-	}
-	return path
-}
-
-// getHomeDir returns the user's home directory
-func getHomeDir() string {
-	if home := getenv("HOME"); home != "" {
-		return home
-	}
-	if home := getenv("USERPROFILE"); home != "" {
-		return home
-	}
-	return ""
-}
-
-// getenv is a helper to get environment variables
-func getenv(key string) string {
-	// Import os inline to avoid adding imports at the top
-	// This is a workaround - in production, import "os" at the top
-	return C.GoString(C.getenv(C.CString(key)))
+	return scheme + path
 }
