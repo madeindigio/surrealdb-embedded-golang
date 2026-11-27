@@ -95,6 +95,21 @@ fn error_json(message: impl std::fmt::Display) -> String {
     .to_string()
 }
 
+/// Pick the error to report from the failed statements of a query: the first
+/// one that is not the "not executed due to a failed/cancelled transaction"
+/// status every other statement of a failed transaction gets (that one says
+/// why it failed, e.g. the THROW), or else the first one.
+fn statement_error(errors: HashMap<usize, surrealdb::Error>) -> String {
+    let mut errors: Vec<(usize, String)> =
+        errors.into_iter().map(|(i, e)| (i, e.to_string())).collect();
+    errors.sort_by_key(|(i, _)| *i);
+    let cause = errors
+        .iter()
+        .find(|(_, e)| !e.contains("not executed due to a"))
+        .unwrap_or(&errors[0]);
+    format!("statement {}: {}", cause.0, cause.1)
+}
+
 /// Run a SurrealQL statement with optional variables and return the first
 /// statement result as a JSON string.
 fn run_query(handle: i32, query: &str, params: Option<JsonMap<String, JsonValue>>) -> *mut c_char {
@@ -116,6 +131,13 @@ fn run_query(handle: i32, query: &str, params: Option<JsonMap<String, JsonValue>
 
     match result {
         Ok(mut response) => {
+            // Any failed statement fails the whole call, not only the first
+            // one: a THROW inside BEGIN ... COMMIT cancels the transaction
+            // and must reach the caller even when statement 0 is a CREATE.
+            let errors = response.take_errors();
+            if !errors.is_empty() {
+                return into_c_string(error_json(statement_error(errors)));
+            }
             // `take::<Value>(0)` yields the raw value of the first statement.
             let json = match response.take::<Value>(0) {
                 Ok(value) => value.into_json_value().to_string(),
